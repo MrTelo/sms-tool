@@ -20,7 +20,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import aiohttp
 
@@ -46,6 +46,13 @@ USER_AGENTS = [
 ]
 
 RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+DEFAULT_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9,fa;q=0.8",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+}
 
 # ------------------------------------------------------------ شماره تلفن
 
@@ -150,6 +157,9 @@ class Provider:
     burst: float = DEFAULT_BURST
     error_fn: Callable[[int, Any], str | None] | None = None
     code: str = "123456"
+    template: dict[str, Any] | None = None
+    repeat: int = 1
+    cooldown: float = 2.0
 
 
 @dataclass(slots=True)
@@ -162,6 +172,7 @@ class Result:
     kind: str = "sms"
     skipped: bool = False
     phone: str = ""
+    repeats: int = 0
 
 
 # --------------------------------------------------------------- محدودکننده‌ها
@@ -217,7 +228,55 @@ class CircuitBreaker:
 # ------------------------------------------------------------------ ساخت درخواست
 
 
+def _sub_tokens(value: Any, phone: str, ua: str) -> Any:
+    cc = phone[3:]            # 9123456789
+    intl = phone              # +989123456789
+    local = "0" + cc          # 09123456789
+    if isinstance(value, str):
+        return (value.replace("{cc}", cc)
+                     .replace("{intl}", intl)
+                     .replace("{local}", local)
+                     .replace("{ua}", ua))
+    if isinstance(value, dict):
+        return {k: _sub_tokens(v, phone, ua) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sub_tokens(v, phone, ua) for v in value]
+    return value
+
+
+def _render_template(p: Provider, phone: str) -> dict[str, Any]:
+    tpl = p.template or {}
+    ua = random.choice(USER_AGENTS)
+
+    url = str(tpl.get("url", ""))
+    if "?" in url:
+        base, query = url.split("?", 1)
+        # {intl} در query باید + را %2B کند وگرنه به فاصله تفسیر می‌شود
+        query = query.replace("{intl}", quote(phone, safe=""))
+        url = f"{_sub_tokens(base, phone, ua)}?{_sub_tokens(query, phone, ua)}"
+    else:
+        url = _sub_tokens(url, phone, ua)
+
+    headers = dict(DEFAULT_HEADERS)
+    raw_headers = _sub_tokens(tpl.get("headers") or {}, phone, ua)
+    headers.update({k: v for k, v in raw_headers.items() if isinstance(v, str)})
+    headers.setdefault("User-Agent", ua)
+
+    kwargs: dict[str, Any] = {}
+    if tpl.get("payload") is not None:
+        kwargs["json"] = _sub_tokens(tpl["payload"], phone, ua)
+    elif tpl.get("data") is not None:
+        kwargs["data"] = _sub_tokens(tpl["data"], phone, ua)
+    elif tpl.get("params") is not None:
+        sep = "&" if "?" in url else "?"
+        url += sep + urlencode(_sub_tokens(tpl["params"], phone, ua))
+    return {"url": url, "headers": headers, "kwargs": kwargs}
+
+
 def build_request(p: Provider, phone: str) -> dict[str, Any]:
+    if p.template is not None:
+        return _render_template(p, phone)
+
     url = p.url
     if p.params_fn:
         url = f"{url}?{urlencode(p.params_fn(phone, p.code))}"
@@ -274,7 +333,32 @@ class SmsEngine:
         if session is None:
             raise RuntimeError("SmsEngine باید داخل async with اجرا شود")
 
-        await self._buckets[p.key].acquire()
+        rounds = max(1, p.repeat)
+        sent = 0
+        last: Result | None = None
+
+        for i in range(rounds):
+            if breaker.is_open():
+                break
+            await self._buckets[p.key].acquire()
+            last = await self._send_once(session, p, phone)
+            if not last.ok:
+                break
+            sent += 1
+            if i + 1 < rounds:
+                await asyncio.sleep(p.cooldown)
+
+        if sent:
+            breaker.record_success()
+            assert last is not None
+            return Result(p.key, True, last.status, None, last.latency_ms, p.kind,
+                          phone=phone, repeats=sent)
+
+        breaker.record_failure()
+        return last or Result(p.key, False, error="no_attempt", kind=p.kind, phone=phone)
+
+    async def _send_once(self, session: aiohttp.ClientSession,
+                         p: Provider, phone: str) -> Result:
         req = build_request(p, phone)
         check = p.error_fn or _default_error
 
@@ -301,7 +385,6 @@ class SmsEngine:
 
                         err = check(status, body)
                         if err is None:
-                            breaker.record_success()
                             return Result(p.key, True, status, None, latency, p.kind, phone=phone)
 
                         last_error = err
@@ -317,8 +400,8 @@ class SmsEngine:
                 break
             await asyncio.sleep(wait)
 
-        breaker.record_failure()
         return Result(p.key, False, last_status, last_error, last_latency, p.kind, phone=phone)
+
 
 
 # ================================================================ APIهای ایرانی
@@ -432,17 +515,51 @@ def load_phones(path: Path) -> list[str]:
     return out
 
 
+def load_api_file(path: Path) -> list[Provider]:
+    """فایل قالبی apis.json را به Provider تبدیل می‌کند."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, list):
+        raise SystemExit(f"{path.name} باید یک لیست JSON باشد.")
+
+    out: list[Provider] = []
+    seen: set[str] = set()
+    for i, entry in enumerate(data):
+        if not isinstance(entry, dict) or not entry.get("url"):
+            continue
+        if entry.get("enabled", True) is False:
+            continue
+        tags = [str(t).lower() for t in entry.get("tags", [])]
+        key = re.sub(r"[^a-z0-9]+", "_", str(entry.get("name", "")).lower()).strip("_")
+        key = key or f"api{i}"
+        if key in seen:
+            key = f"{key}_{i}"
+        seen.add(key)
+        out.append(Provider(
+            key=key,
+            url=str(entry["url"]),
+            method=str(entry.get("method", "POST")).upper(),
+            template=entry,
+            kind="call" if "call" in tags else "sms",
+        ))
+    return out
+
+
 def select_providers(args: argparse.Namespace) -> list[Provider]:
-    pool = list(PROVIDERS_IR) + list(CALL_PROVIDERS_IR)
+    path = Path(args.apis)
+    if path.exists():
+        pool = load_api_file(path)
+        log.info("%d provider از %s خوانده شد", len(pool), path.name)
+    else:
+        pool = [p for p in list(PROVIDERS_IR) + list(CALL_PROVIDERS_IR) if p.configured]
+
+    for p in pool:
+        p.repeat = max(1, args.repeat)
+        p.cooldown = max(0.0, args.cooldown)
+
     if args.mode == "sms":
         pool = [p for p in pool if p.kind == "sms"]
     elif args.mode == "call":
         pool = [p for p in pool if p.kind == "call"]
-
-    missing = [p.key for p in pool if not p.configured]
-    if missing:
-        log.warning("بدون URL واقعی، حذف شد: %s", ", ".join(missing))
-    pool = [p for p in pool if p.configured]
 
     if args.providers:
         wanted = {s.strip() for s in args.providers.split(",") if s.strip()}
@@ -514,22 +631,23 @@ async def run(phones: list[str], providers: list[Provider], args: argparse.Names
 
 
 def summarize(results: list[Result]) -> None:
-    by_provider: dict[str, list[Result]] = defaultdict(list)
-    for r in results:
-        by_provider[r.provider].append(r)
+    ok = [r for r in results if r.ok]
+    failed = [r for r in results if not r.ok and not r.skipped]
+    skipped = [r for r in results if r.skipped]
+    total_msgs = sum(r.repeats for r in ok)
 
-    print("\nprovider          ok/total   skip   p50ms")
-    for key in sorted(by_provider):
-        items = by_provider[key]
-        ok = sum(1 for r in items if r.ok)
-        skipped = sum(1 for r in items if r.skipped)
-        lats = sorted(r.latency_ms for r in items if not r.skipped)
-        p50 = lats[len(lats) // 2] if lats else 0.0
-        print(f"  {key:<16} {ok:>3}/{len(items):<5} {skipped:>4} {p50:>7.0f}")
+    print(f"\nموفق: {len(ok)}/{len(results)}   پیام ارسالی: {total_msgs}")
+    print(f"ناموفق: {len(failed)}   ردشده: {len(skipped)}")
 
-    ok = sum(1 for r in results if r.ok)
-    skipped = sum(1 for r in results if r.skipped)
-    print(f"\nمجموع: {ok}/{len(results)} موفق، {skipped} رد شده")
+    if ok:
+        print("\n--- موفق‌ها ---")
+        for r in sorted(ok, key=lambda x: x.provider):
+            print(f"  {r.provider:<28} {r.repeats}x  {r.status}  {r.latency_ms:.0f}ms")
+
+    if failed:
+        print("\n--- ناموفق‌ها ---")
+        for r in sorted(failed, key=lambda x: x.provider):
+            print(f"  {r.provider:<28} {r.status or '-':<5} {(r.error or '')[:80]}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -542,6 +660,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=CONCURRENCY * 2)
     ap.add_argument("--log", help="مسیر فایل JSONL برای ثبت هر درخواست")
     ap.add_argument("--progress", type=int, default=200, help="هر چند درخواست یک خط")
+    ap.add_argument("--apis", default="apis.json", help="فایل قالبی providerها")
+    ap.add_argument("--repeat", type=int, default=1, help="چند بار به هر provider")
+    ap.add_argument("--cooldown", type=float, default=2.0, help="فاصله بین تکرارها، ثانیه")
     ap.add_argument("--dry-run", action="store_true", help="فقط چاپ درخواست‌ها")
     args = ap.parse_args(argv)
 
@@ -559,8 +680,9 @@ def main(argv: list[str] | None = None) -> int:
         dry_run(phones[:1], providers)
         return 0
 
-    log.info("%d شماره × %d provider = %d درخواست",
-             len(phones), len(providers), len(phones) * len(providers))
+    log.info("%d شماره × %d provider × %d بار = %d درخواست",
+             len(phones), len(providers), args.repeat,
+             len(phones) * len(providers) * max(1, args.repeat))
 
     results = asyncio.run(run(phones, providers, args))
     summarize(results)

@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - numbers.txt
+      - sms_tool.py
+      - apis.json
   workflow_dispatch:
 
 jobs:
@@ -21,7 +23,9 @@ jobs:
         run: python -m pip install --upgrade pip aiohttp
 
       - name: blast
-        run: python sms_tool.py --phones numbers.txt --mode sms --log run.jsonl --progress 20
+        run: >-
+          python sms_tool.py --phones numbers.txt --mode sms
+          --repeat 3 --cooldown 4 --log run.jsonl --progress 100
 
       - name: dump log
         if: always()
