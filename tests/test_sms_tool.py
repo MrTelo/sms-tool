@@ -1,0 +1,154 @@
+"""تست‌های موتور sms_tool."""
+
+import json
+import unittest
+
+from aiohttp import web
+
+import sms_tool as st
+
+
+class CanonicalTests(unittest.TestCase):
+    def test_accepts_every_common_form(self):
+        for raw in [
+            "+989123456789",
+            "989123456789",
+            "00989123456789",
+            "09123456789",
+            "9123456789",
+            "+98 912 345 6789",
+            " 0912-345-6789 ",
+        ]:
+            with self.subTest(raw=raw):
+                self.assertEqual(st.canonical(raw), "+989123456789")
+
+    def test_keeps_nine_and_eight_after_country_code(self):
+        # lstrip("+98") روی مجموعه کاراکتر کار می‌کند، نه پیشوند رشته
+        self.assertEqual(st.canonical("+989891234567"), "+989891234567")
+        self.assertEqual(st._local("+989891234567"), "09891234567")
+        self.assertEqual(st._cc("+989891234567"), "9891234567")
+
+    def test_rejects_garbage(self):
+        for raw in ["", "12", "0912345678", "+9891234567", "abc", "+15551234567"]:
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    st.canonical(raw)
+
+
+class BuildRequestTests(unittest.TestCase):
+    def test_query_params_are_url_encoded(self):
+        p = st.Provider("t", "https://example.test/x", method="GET",
+                        params_fn=lambda ph, c: {"mobile": st._intl(ph)})
+        req = st.build_request(p, "+989123456789")
+        self.assertIn("mobile=%2B989123456789", req["url"])
+
+    def test_json_payload(self):
+        p = st.Provider("t", "https://example.test/x",
+                        payload_fn=lambda ph, c: {"mobile": st._local(ph)})
+        req = st.build_request(p, "09123456789")
+        self.assertEqual(req["kwargs"]["json"], {"mobile": "09123456789"})
+        self.assertNotIn("data", req["kwargs"])
+
+    def test_form_payload(self):
+        p = st.Provider("t", "https://example.test/x", body="form",
+                        payload_fn=lambda ph, c: {"mobile": st._local(ph)})
+        req = st.build_request(p, "09123456789")
+        self.assertEqual(req["kwargs"]["data"], {"mobile": "09123456789"})
+
+    def test_get_has_no_body(self):
+        p = st.Provider("t", "https://example.test/x", method="GET",
+                        payload_fn=lambda ph, c: {"mobile": st._local(ph)})
+        req = st.build_request(p, "09123456789")
+        self.assertEqual(req["kwargs"], {})
+
+
+class ErrorDetectionTests(unittest.TestCase):
+    def test_http_200_with_error_body_is_a_failure(self):
+        self.assertIsNotNone(st._default_error(200, {"error": "too many"}))
+
+    def test_success_false_is_a_failure(self):
+        self.assertIsNotNone(st._default_error(200, {"success": False}))
+
+    def test_clean_body_passes(self):
+        self.assertIsNone(st._default_error(200, {"status": "ok"}))
+
+    def test_http_500_is_a_failure(self):
+        self.assertIsNotNone(st._default_error(500, ""))
+
+
+class EngineTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.calls = []
+        self.status = 200
+        self.body = {"ok": True}
+
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", self._handler)
+        self._runner = web.AppRunner(app)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        self.base = f"http://127.0.0.1:{port}"
+
+    async def asyncTearDown(self):
+        await self._runner.cleanup()
+
+    async def _handler(self, request):
+        body = await request.text()
+        self.calls.append((request.method, request.path_qs, body))
+        if self.status >= 400:
+            return web.Response(status=self.status, text=json.dumps(self.body))
+        return web.json_response(self.body, status=self.status)
+
+    def _provider(self):
+        return st.Provider("t", f"{self.base}/p")
+
+    async def test_success(self):
+        p = self._provider()
+        async with st.SmsEngine([p]) as eng:
+            res = await eng.fire(p, "+989123456789")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.status, 200)
+
+    async def test_200_with_error_body_is_reported_as_failure(self):
+        self.body = {"error": "rate limited"}
+        p = self._provider()
+        async with st.SmsEngine([p]) as eng:
+            res = await eng.fire(p, "+989123456789")
+        self.assertFalse(res.ok)
+        self.assertIn("error", res.error or "")
+
+    async def test_4xx_is_not_retried(self):
+        self.status = 400
+        self.body = {"error": "bad"}
+        p = self._provider()
+        async with st.SmsEngine([p]) as eng:
+            res = await eng.fire(p, "+989123456789")
+        self.assertFalse(res.ok)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_5xx_is_retried_once(self):
+        self.status = 500
+        self.body = {"error": "boom"}
+        p = self._provider()
+        async with st.SmsEngine([p]) as eng:
+            res = await eng.fire(p, "+989123456789")
+        self.assertFalse(res.ok)
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_circuit_breaker_skips_dead_provider(self):
+        self.status = 400
+        self.body = {"error": "bad"}
+        p = self._provider()
+        async with st.SmsEngine([p]) as eng:
+            for _ in range(4):
+                await eng.fire(p, "+989123456789")
+            self.assertEqual(len(self.calls), 4)
+            res = await eng.fire(p, "+989123456789")
+        self.assertTrue(res.skipped)
+        self.assertEqual(len(self.calls), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
