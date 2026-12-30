@@ -345,7 +345,11 @@ $('#start').addEventListener('click', async () => {
     pollTimer = setInterval(poll, 4000);
     setTimeout(poll, 3000);
   } catch (e) {
-    say('<span class="bad">' + e.message + '</span>');
+    const needPerm = /Resource not accessible|403/.test(e.message);
+    const msg = needPerm
+      ? 'توکن دسترسی <b>Actions: Read and write</b> ندارد — در settings/tokens آن را Edit کن و این دسترسی را بده.'
+      : e.message;
+    say('<span class="bad">' + msg + '</span>');
     log(e.message);
     $('#start').disabled = false;
     $('#stop').disabled = true;
