@@ -176,6 +176,8 @@ function renderStr(s, sp, ua) {
     .replaceAll('{cc}', sp.cc)
     .replaceAll('{intl}', sp.intl)
     .replaceAll('{local}', sp.local)
+    .replaceAll('{nop}', '98' + sp.cc)
+    .replaceAll('{00}', '0098' + sp.cc)
     .replaceAll('{ua}', ua);
 }
 

@@ -64,6 +64,25 @@ class BuildRequestTests(unittest.TestCase):
         req = st.build_request(p, "09123456789")
         self.assertEqual(req["kwargs"], {})
 
+    def test_all_number_formats_come_from_one_input(self):
+        p = st.Provider("t", "x", template={
+            "url": "https://example.test/?intl={intl}&local={local}&cc={cc}&nop={nop}&z={00}",
+        })
+        req = st.build_request(p, "09123456789")
+        url = req["url"]
+        for part in ("intl=%2B989123456789", "local=09123456789", "cc=9123456789",
+                     "nop=989123456789", "z=00989123456789"):
+            self.assertIn(part, url)
+
+    def test_user_agents_are_firefox(self):
+        self.assertGreaterEqual(len(st.USER_AGENTS), 10)
+        for ua in st.USER_AGENTS:
+            self.assertIn("Firefox/", ua)
+            self.assertNotIn("Chrome/", ua)
+        p = st.Provider("t", "https://example.test/x")
+        req = st.build_request(p, "09123456789")
+        self.assertIn(req["headers"]["User-Agent"], st.USER_AGENTS)
+
 
 class ErrorDetectionTests(unittest.TestCase):
     def test_http_200_with_error_body_is_a_failure(self):
@@ -178,6 +197,8 @@ class ApiFileTests(unittest.TestCase):
             self.assertTrue(req["url"].startswith("http"), p.key)
             self.assertNotIn("{local}", req["url"])
             self.assertNotIn("{cc}", req["url"])
+            self.assertNotIn("{nop}", req["url"])
+            self.assertNotIn("{00}", req["url"])
 
 
 class PhoneInputTests(unittest.TestCase):
