@@ -170,7 +170,7 @@ class ApiFileTests(unittest.TestCase):
         calls = {p.key for p in providers if p.kind == "call"}
         for k in ("digikala_call", "digikalajet_call", "alibaba_call", "namava_call",
                   "snapp_call", "trip_call", "tapsi_call", "tapsi_drivers_call",
-                  "tap30_call", "paklean_call", "novinbook_call", "azki_call",
+                  "tap30_call", "paklean_call", "novibook_call", "azki_call",
                   "ragham_call", "mrbilit_call", "gap_call"):
             self.assertIn(k, calls)
         for p in providers:
