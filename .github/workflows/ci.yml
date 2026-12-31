@@ -25,4 +25,6 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: dry run
-        run: python sms_tool.py --phones numbers.example.txt --dry-run
+        run: |
+          python sms_tool.py --phone 09123456789 --dry-run > /dev/null
+          python sms_tool.py --phones numbers.example.txt --dry-run > /dev/null

@@ -1,12 +1,27 @@
 name: run
 
 on:
-  push:
-    paths:
-      - numbers.txt
-      - sms_tool.py
-      - apis.json
   workflow_dispatch:
+    inputs:
+      phone:
+        description: "شماره هدف"
+        required: true
+      mode:
+        description: "sms | call | both"
+        required: false
+        default: "sms"
+      repeat:
+        description: "چند بار به هر provider"
+        required: false
+        default: "3"
+      burst:
+        description: "رگبار: تعداد درخواست هم‌زمان به هر provider"
+        required: false
+        default: "1"
+      cooldown:
+        description: "فاصله بین تکرارها (ثانیه)"
+        required: false
+        default: "4"
 
 jobs:
   blast:
@@ -23,9 +38,16 @@ jobs:
         run: python -m pip install --upgrade pip aiohttp
 
       - name: blast
+        env:
+          PHONE: ${{ inputs.phone }}
+          MODE: ${{ inputs.mode }}
+          REPEAT: ${{ inputs.repeat }}
+          BURST: ${{ inputs.burst }}
+          COOLDOWN: ${{ inputs.cooldown }}
         run: >-
-          python sms_tool.py --phones numbers.txt --mode sms
-          --repeat 3 --cooldown 4 --log run.jsonl --progress 100
+          python sms_tool.py --phone "$PHONE" --mode "$MODE"
+          --repeat "$REPEAT" --burst "$BURST" --cooldown "$COOLDOWN"
+          --log run.jsonl --progress 100
 
       - name: dump log
         if: always()

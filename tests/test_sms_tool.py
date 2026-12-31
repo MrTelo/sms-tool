@@ -1,7 +1,10 @@
 """تست‌های موتور sms_tool."""
 
+import contextlib
+import io
 import json
 import unittest
+from pathlib import Path
 
 from aiohttp import web
 
@@ -148,6 +151,47 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             res = await eng.fire(p, "+989123456789")
         self.assertTrue(res.skipped)
         self.assertEqual(len(self.calls), 4)
+
+    async def test_burst_copies_are_sent_together(self):
+        p = self._provider()
+        p.copies = 3
+        async with st.SmsEngine([p]) as eng:
+            res = await eng.fire(p, "+989123456789")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.repeats, 3)
+        self.assertEqual(len(self.calls), 3)
+
+
+class ApiFileTests(unittest.TestCase):
+    def test_every_entry_builds_a_request_and_calls_exist(self):
+        path = Path(st.__file__).with_name("apis.json")
+        providers = st.load_api_file(path)
+        self.assertGreater(len(providers), 250)
+        calls = {p.key for p in providers if p.kind == "call"}
+        for k in ("digikala_call", "digikalajet_call", "alibaba_call", "namava_call",
+                  "snapp_call", "trip_call", "tapsi_call", "tapsi_drivers_call",
+                  "tap30_call", "paklean_call", "novinbook_call", "azki_call",
+                  "ragham_call", "mrbilit_call", "gap_call"):
+            self.assertIn(k, calls)
+        for p in providers:
+            req = st.build_request(p, "09123456789")
+            self.assertTrue(req["url"].startswith("http"), p.key)
+            self.assertNotIn("{local}", req["url"])
+            self.assertNotIn("{cc}", req["url"])
+
+
+class PhoneInputTests(unittest.TestCase):
+    def test_phone_argument_works_in_dry_run(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = st.main(["--phone", "09123456789", "--burst", "3", "--dry-run",
+                          "--apis", "no-such-apis.json"])
+        self.assertEqual(rc, 0)
+        self.assertIn("+989123456789", out.getvalue())
+
+    def test_builtin_call_providers_are_configured(self):
+        self.assertGreaterEqual(len(st.CALL_PROVIDERS_IR), 12)
+        self.assertTrue(all(p.configured and p.kind == "call" for p in st.CALL_PROVIDERS_IR))
 
 
 if __name__ == "__main__":
