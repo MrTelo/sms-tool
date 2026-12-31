@@ -668,45 +668,78 @@ def dry_run(phones: list[str], providers: list[Provider]) -> None:
                 print(f"      body: {json.dumps(payload, ensure_ascii=False)}")
 
 
-async def run(phones: list[str], providers: list[Provider], args: argparse.Namespace) -> list[Result]:
-    queue: asyncio.Queue[tuple[str, Provider]] = asyncio.Queue()
+def wave_items(phones: list[str], providers: list[Provider],
+               last_ok: dict[str, float], holdoff: float,
+               now: float) -> list[tuple[str, Provider]]:
+    """providerهایی که از آخرین موفقیتشان holdoff گذشته باشد."""
+    out: list[tuple[str, Provider]] = []
     for phone in phones:
         for p in providers:
-            queue.put_nowait((phone, p))
+            last = last_ok.get(f"{phone}|{p.key}")
+            if holdoff <= 0 or last is None or (now - last) >= holdoff:
+                out.append((phone, p))
+    return out
 
-    total = queue.qsize()
-    done = 0
+
+async def run(phones: list[str], providers: list[Provider], args: argparse.Namespace) -> list[Result]:
     results: list[Result] = []
     stop = asyncio.Event()
+    last_ok: dict[str, float] = {}
 
     loop = asyncio.get_running_loop()
     try:
         loop.add_signal_handler(signal.SIGINT, stop.set)
+        loop.add_signal_handler(signal.SIGTERM, stop.set)
     except NotImplementedError:
         pass
+
+    forever = bool(getattr(args, "forever", False))
+    pause = max(0.0, float(getattr(args, "pause", 0.0)))
+    holdoff = max(0.0, float(getattr(args, "holdoff", 0.0)))
 
     log_fh = open(args.log, "a", encoding="utf-8") if args.log else None
     try:
         async with SmsEngine(providers, concurrency=args.concurrency) as eng:
+            wave = 0
+            while not stop.is_set():
+                wave += 1
+                queue: asyncio.Queue[tuple[str, Provider]] = asyncio.Queue()
+                for item in wave_items(phones, providers, last_ok, holdoff, time.monotonic()):
+                    queue.put_nowait(item)
 
-            async def worker() -> None:
-                nonlocal done
-                while not stop.is_set():
-                    try:
-                        phone, p = queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        return
-                    res = await eng.fire(p, phone)
-                    results.append(res)
-                    done += 1
-                    if log_fh is not None:
-                        log_fh.write(json.dumps(asdict(res), ensure_ascii=False) + "\n")
-                        log_fh.flush()
-                    if args.progress and done % args.progress == 0:
-                        print(f"  {done}/{total}", file=sys.stderr)
+                total = queue.qsize()
+                done = 0
+                wave_results: list[Result] = []
 
-            workers = [asyncio.create_task(worker()) for _ in range(args.workers)]
-            await asyncio.gather(*workers)
+                async def worker() -> None:
+                    nonlocal done
+                    while not stop.is_set():
+                        try:
+                            phone, p = queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            return
+                        res = await eng.fire(p, phone)
+                        wave_results.append(res)
+                        if res.ok:
+                            last_ok[f"{phone}|{p.key}"] = time.monotonic()
+                        done += 1
+                        if log_fh is not None:
+                            log_fh.write(json.dumps(asdict(res), ensure_ascii=False) + "\n")
+                            log_fh.flush()
+                        if args.progress and done % args.progress == 0:
+                            print(f"  دور {wave}: {done}/{total}", file=sys.stderr)
+
+                workers = [asyncio.create_task(worker()) for _ in range(args.workers)]
+                await asyncio.gather(*workers)
+
+                results.extend(wave_results)
+                ok = sum(1 for r in wave_results if r.ok)
+                sent = sum(r.repeats for r in wave_results if r.ok)
+                print(f"دور {wave}: {total} درخواست · موفق {ok} · ارسال {sent}", flush=True)
+
+                if not forever:
+                    break
+                await asyncio.sleep(pause)
     finally:
         if log_fh is not None:
             log_fh.close()
@@ -751,6 +784,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--burst", type=int, default=1,
                     help="رگبار: چند درخواست هم‌زمان به هر provider در هر دور")
     ap.add_argument("--cooldown", type=float, default=2.0, help="فاصله بین تکرارها، ثانیه")
+    ap.add_argument("--forever", action="store_true", help="دورها را بی‌پایان تکرار کن (ارسال پیوسته)")
+    ap.add_argument("--pause", type=float, default=30.0, help="مکث بین دورها در حالت forever، ثانیه")
+    ap.add_argument("--holdoff", type=float, default=90.0,
+                    help="بعد از موفقیت هر provider این مدت به آن دست نزن، ثانیه")
     ap.add_argument("--dry-run", action="store_true", help="فقط چاپ درخواست‌ها")
     args = ap.parse_args(argv)
 

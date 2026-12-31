@@ -201,6 +201,16 @@ class ApiFileTests(unittest.TestCase):
             self.assertNotIn("{00}", req["url"])
 
 
+class WaveTests(unittest.TestCase):
+    def test_holdoff_skips_recent_success(self):
+        p = st.Provider("t", "https://example.test/x")
+        phone = "+989123456789"
+        last = {f"{phone}|t": 1000.0}
+        self.assertEqual(len(st.wave_items([phone], [p], last, 120.0, 1050.0)), 0)
+        self.assertEqual(len(st.wave_items([phone], [p], last, 120.0, 1120.0)), 1)
+        self.assertEqual(len(st.wave_items([phone], [p], {}, 120.0, 1050.0)), 1)
+
+
 class PhoneInputTests(unittest.TestCase):
     def test_phone_argument_works_in_dry_run(self):
         out = io.StringIO()

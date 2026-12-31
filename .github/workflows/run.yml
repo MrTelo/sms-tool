@@ -22,6 +22,14 @@ on:
         description: "فاصله بین تکرارها (ثانیه)"
         required: false
         default: "4"
+      pause:
+        description: "مکث بین دورها (ثانیه)"
+        required: false
+        default: "30"
+      holdoff:
+        description: "بعد از موفقیت هر provider این مدت به آن دست نزن (ثانیه)"
+        required: false
+        default: "90"
 
 jobs:
   blast:
@@ -44,9 +52,12 @@ jobs:
           REPEAT: ${{ inputs.repeat }}
           BURST: ${{ inputs.burst }}
           COOLDOWN: ${{ inputs.cooldown }}
+          PAUSE: ${{ inputs.pause }}
+          HOLDOFF: ${{ inputs.holdoff }}
         run: >-
           python sms_tool.py --phone "$PHONE" --mode "$MODE"
           --repeat "$REPEAT" --burst "$BURST" --cooldown "$COOLDOWN"
+          --pause "$PAUSE" --holdoff "$HOLDOFF" --forever
           --log run.jsonl --progress 100
 
       - name: dump log
