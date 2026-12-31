@@ -68,7 +68,7 @@ class BuildRequestTests(unittest.TestCase):
         p = st.Provider("t", "x", template={
             "url": "https://example.test/?intl={intl}&local={local}&cc={cc}&nop={nop}&z={00}",
         })
-        req = st.build_request(p, "09123456789")
+        req = st.build_request(p, "+989123456789")
         url = req["url"]
         for part in ("intl=%2B989123456789", "local=09123456789", "cc=9123456789",
                      "nop=989123456789", "z=00989123456789"):
@@ -193,7 +193,7 @@ class ApiFileTests(unittest.TestCase):
                   "ragham_call", "mrbilit_call", "gap_call"):
             self.assertIn(k, calls)
         for p in providers:
-            req = st.build_request(p, "09123456789")
+            req = st.build_request(p, "+989123456789")
             self.assertTrue(req["url"].startswith("http"), p.key)
             self.assertNotIn("{local}", req["url"])
             self.assertNotIn("{cc}", req["url"])
