@@ -9,6 +9,7 @@ from pathlib import Path
 from aiohttp import web
 
 import sms_tool as st
+import sms_bomber as sb
 
 
 class CanonicalTests(unittest.TestCase):
@@ -223,6 +224,27 @@ class PhoneInputTests(unittest.TestCase):
     def test_builtin_call_providers_are_configured(self):
         self.assertGreaterEqual(len(st.CALL_PROVIDERS_IR), 12)
         self.assertTrue(all(p.configured and p.kind == "call" for p in st.CALL_PROVIDERS_IR))
+
+
+class BomberScriptTests(unittest.TestCase):
+    def test_canonical_and_fields(self):
+        self.assertEqual(sb.canonical("09123456789"), "+989123456789")
+        f = sb.fields("+989123456789")
+        self.assertEqual(f["local"], "09123456789")
+        self.assertEqual(f["intl"], "+989123456789")
+        self.assertEqual(f["cc"], "9123456789")
+        self.assertEqual(f["nop"], "989123456789")
+        self.assertEqual(f["00"], "00989123456789")
+
+    def test_build_request(self):
+        entry = {"name": "t", "method": "POST", "url": "https://example.test/auth",
+                 "headers": {"User-Agent": "{ua}", "Content-Type": "application/json"},
+                 "payload": {"mobile": "{local}", "username": "{nop}"}}
+        method, _url, headers, kwargs = sb.build(entry, "+989123456789", "UA-TEST")
+        self.assertEqual(method, "POST")
+        self.assertEqual(headers["User-Agent"], "UA-TEST")
+        self.assertEqual(kwargs["json"], {"mobile": "09123456789", "username": "989123456789"})
+        self.assertTrue(all("Firefox/" in ua for ua in sb.USER_AGENTS))
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ jobs:
         run: python -m pip install --upgrade pip aiohttp
 
       - name: compile
-        run: python -m py_compile sms_tool.py tests/test_sms_tool.py
+        run: python -m py_compile sms_tool.py sms_bomber.py tests/test_sms_tool.py
 
       - name: test
         run: python -m unittest discover -s tests -v
